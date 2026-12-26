@@ -1,0 +1,121 @@
+name: Timestral BTC
+run-name: Timestral ${{ inputs.action || 'auto' }}
+
+on:
+  push:                          # يبدأ فور تحديث ملفات الكود
+    paths:
+      - "**.py"
+      - "requirements*.txt"
+      - ".github/workflows/run.yml"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "auto = دورة متواصلة | forecast = توقع جديد (كل النماذج) | verify = تحقق من آخر توقع | score = تقييم تراكمي وتحديث الأوزان"
+        type: choice
+        options:
+          - auto
+          - forecast
+          - verify
+          - score
+        default: auto
+
+permissions:
+  contents: write
+  actions: write                 # لإطلاق الدورة التالية
+
+concurrency:
+  group: timestral-${{ (github.event_name == 'push' || inputs.action == 'auto') && 'chain' || inputs.action }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}   # تحديث الملفات يلغي الدورة القديمة ويبدأ من جديد
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ACTION: ${{ inputs.action || 'auto' }}
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # المكتبات: تُثبَّت مرة واحدة فقط ثم تُستعاد من الكاش
+      - name: Restore libraries cache
+        id: venv
+        uses: actions/cache@v4
+        with:
+          path: .venv-models
+          key: venv-models-${{ runner.os }}-py311-${{ hashFiles('requirements-models.txt', 'requirements-extra.txt') }}
+
+      - name: Install libraries (only when cache is missing)
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv-models
+          .venv-models/bin/pip install --progress-bar off -q --upgrade pip
+          .venv-models/bin/pip install --progress-bar off -q torch --index-url https://download.pytorch.org/whl/cpu
+          .venv-models/bin/pip install --progress-bar off -r requirements-models.txt
+          # المكتبات الإضافية واحدة واحدة: فشل مكتبة لا يوقف الباقي (النموذج المعني فقط يظهر "فشل التحميل")
+          for p in $(grep -v '^#' requirements-extra.txt); do
+            .venv-models/bin/pip install --progress-bar off -q "$p" || echo "::warning::تعذر تثبيت $p"
+          done
+
+      # أوزان النماذج: تُحمَّل مرة واحدة فقط ثم تُستعاد من الكاش
+      - name: Restore Timestral weights cache
+        if: env.ACTION == 'forecast' || env.ACTION == 'auto'
+        uses: actions/cache@v4
+        with:
+          path: hf_cache
+          key: hf-timestral-209m-v1
+
+      - name: Restore other models weights cache
+        if: env.ACTION == 'forecast' || env.ACTION == 'auto'
+        uses: actions/cache@v4
+        with:
+          path: hf_models
+          key: hf-models-v2
+
+      # مصدر Kronos (ليس حزمة pip): استنساخ سطحي. للثبات ثبّته على commit محدد بدل آخر نسخة
+      - name: Fetch Kronos source
+        if: env.ACTION == 'forecast' || env.ACTION == 'auto'
+        run: git clone --depth 1 https://github.com/shiyu-coder/Kronos.git Kronos || echo "::warning::تعذر استنساخ Kronos"
+
+      - name: Run
+        env:
+          HF_HOME: ${{ github.workspace }}/hf_models
+        run: |
+          if [ "$ACTION" = "auto" ]; then
+            # يتحقق من التوقع السابق، يحدّث الأوزان، ثم يتوقع من جديد
+            .venv-models/bin/python verify.py || echo "::warning::فشل verify"
+            .venv-models/bin/python score.py || echo "::warning::فشل score"
+            .venv-models/bin/python forecast.py
+          elif [ "$ACTION" = "forecast" ]; then
+            .venv-models/bin/python forecast.py
+          elif [ "$ACTION" = "score" ]; then
+            .venv-models/bin/python score.py
+          else
+            .venv-models/bin/python verify.py
+          fi
+
+      - name: Save forecast history / weights to repo
+        if: env.ACTION != 'verify'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          git commit -m "$ACTION $(date -u +%FT%TZ)" || echo "nothing to commit"
+          git pull --rebase
+          git push
+
+  next:                          # ينتظر ربع ساعة بعد انتهاء التشغيل ثم يطلق دورة جديدة
+    needs: run
+    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.action == 'auto') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: sleep 900
+      - run: gh workflow run run.yml --ref "$GITHUB_REF_NAME" -f action=auto
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
