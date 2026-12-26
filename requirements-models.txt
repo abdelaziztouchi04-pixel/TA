@@ -1,0 +1,9 @@
+numpy
+pandas
+yfinance>=0.2.50
+safetensors
+huggingface_hub
+timecopilot-timestral==0.1.0
+chronos-forecasting>=2.0
+timesfm[torch]>=3.0
+tfc-t0[torch]>=0.6.0
