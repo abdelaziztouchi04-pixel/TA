@@ -81,6 +81,19 @@ jobs:
                 SharedPreferences p = getSharedPreferences("w", 0);
                 p.edit().putBoolean("x2", !p.getBoolean("x2", false)).apply();
               });
+              TextView info = new TextView(this);
+              info.setTextSize(16);
+              info.setTextDirection(android.view.View.TEXT_DIRECTION_LTR);
+              add("فحص القراءة", () -> {
+                Intent i = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                android.os.BatteryManager m = getSystemService(android.os.BatteryManager.class);
+                info.setText("current: " + m.getLongProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                    + "\nvoltage mV: " + i.getIntExtra("voltage", 0)
+                    + "\nplugged: " + i.getIntExtra("plugged", 0)
+                    + "\nstatus: " + i.getIntExtra("status", 0)
+                    + "\ncounter: " + m.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER));
+              });
+              box.addView(info);
               setContentView(box);
             }
             private void add(String text, Runnable action) {
@@ -112,7 +125,8 @@ jobs:
             private WindowManager wm;
             private TextView view;
             private WindowManager.LayoutParams lp;
-            private int unplugged = 0;
+            private int unplugged = 0, ticks = 0, ref = 0;
+            private boolean falling = false;
 
             private final Runnable tick = new Runnable() {
               @Override public void run() {
@@ -162,10 +176,24 @@ jobs:
               boolean plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
               double ma = Math.abs(cur) > 10000 ? cur / 1000.0 : cur;
               SharedPreferences p = getSharedPreferences("w", 0);
-              // learn which sign means "draining" while unplugged (differs between phones)
+              // the current sign is trusted only if this phone shows a different one while charging
               unplugged = plugged ? 0 : unplugged + 1;
-              if (unplugged > 3 && cur != 0) p.edit().putInt("sign", Long.signum(cur)).apply();
-              boolean draining = !plugged || Long.signum(cur) == p.getInt("sign", -1);
+              int sign = Long.signum(cur);
+              int dis = p.getInt("dis", 0);
+              if (unplugged > 5 && sign != 0) p.edit().putInt("dis", sign).apply();
+              if (plugged && dis != 0 && sign != 0 && sign != dis) p.edit().putBoolean("signed", true).apply();
+              // backup check: is the stored charge going down over the last minute?
+              int counter = getSystemService(BatteryManager.class)
+                  .getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+              if (!plugged || ref <= 0) { ref = counter; ticks = 0; falling = false; }
+              else if (++ticks >= 60) {
+                if (counter != ref) falling = counter < ref;
+                ref = counter; ticks = 0;
+              }
+              int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, 0);
+              boolean draining = !plugged || falling
+                  || status == BatteryManager.BATTERY_STATUS_DISCHARGING
+                  || (p.getBoolean("signed", false) && sign == dis);
               double watts = Math.abs(ma) * mv / 1000000.0;
               if (p.getBoolean("x2", false)) watts *= 2;
               view.setText(String.format(Locale.US, "%.1f W", watts));
